@@ -18,8 +18,8 @@ pub struct SessionWriter {
     dir: PathBuf,
     next_seq: u64,
     quota_bytes: u64,
-    /// `ts_ns` of the newest snapshot already on disk (None when the dir has none or it is unreadable).
-    last_ts_ns: Option<u64>,
+    /// Exact bytes of the newest `RECENT_WINDOW` snapshots already on disk (record identity for re-read detection).
+    recent: std::collections::HashSet<Vec<u8>>,
 }
 
 impl SessionWriter {
@@ -29,12 +29,12 @@ impl SessionWriter {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
         let next_seq = probe_next_seq(&dir);
-        let last_ts_ns = last_snap_ts_ns(&dir, next_seq);
+        let recent = recent_snaps(&dir, next_seq);
         Ok(SessionWriter {
             dir,
             next_seq,
             quota_bytes,
-            last_ts_ns,
+            recent,
         })
     }
 
@@ -66,19 +66,18 @@ impl SessionWriter {
         self.enforce_quota()
     }
 
-    /// Write `json_bytes` as the next snapshot only when `ts_ns` is newer than the newest snapshot already
-    /// on disk. The device ring is not consumed by reads, so every drain re-reads records that were
-    /// persisted by an earlier drain; without this guard each drain re-persisted them as new files
-    /// (A1766: ~190 GB of byte-identical 80-byte snapshots on carbon). `ts_ns` is wall-clock, so a
-    /// reboot that resets the device `seq` does not make new events look old. Returns whether a file was written.
-    pub fn write_snap_if_newer(&mut self, ts_ns: u64, json_bytes: &[u8]) -> io::Result<bool> {
-        if let Some(last) = self.last_ts_ns {
-            if ts_ns <= last {
-                return Ok(false);
-            }
+    /// Write `json_bytes` as the next snapshot unless the very same record is already among the newest
+    /// `RECENT_WINDOW` snapshots on disk. The device ring is not consumed by reads, so every drain re-reads
+    /// records persisted by an earlier drain; without this guard each drain re-persisted them as new files
+    /// (A1766: ~190 GB of byte-identical 80-byte snapshots on carbon). Identity is the exact record bytes
+    /// (seq, ts_ns, uid, pid, blob_len), not an ordering, so clock steps, equal timestamps and a `seq` reset
+    /// after reboot never suppress a record that is not already on disk. Returns whether a file was written.
+    pub fn write_snap_if_new(&mut self, json_bytes: &[u8]) -> io::Result<bool> {
+        if self.recent.contains(json_bytes) {
+            return Ok(false);
         }
         self.write_snap(json_bytes)?;
-        self.last_ts_ns = Some(ts_ns);
+        self.recent.insert(json_bytes.to_vec());
         Ok(true)
     }
 
@@ -153,13 +152,18 @@ fn probe_next_seq(dir: &Path) -> u64 {
     max.map(|n| n + 1).unwrap_or(0)
 }
 
-/// `ts_ns` recorded in the newest snapshot (`snap-{next_seq-1}.json`), if present and parseable.
-fn last_snap_ts_ns(dir: &Path, next_seq: u64) -> Option<u64> {
-    let last = next_seq.checked_sub(1)?;
-    let text = fs::read_to_string(dir.join(format!("snap-{last:05}.json"))).ok()?;
-    let rest = text.split("\"ts_ns\":").nth(1)?;
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
+/// How many of the newest snapshots are compared against when deciding whether a record is already persisted.
+const RECENT_WINDOW: u64 = 64;
+
+/// Contents of the newest `RECENT_WINDOW` snapshots (`snap-{next_seq-1}` downwards); unreadable or trimmed files are skipped.
+fn recent_snaps(dir: &Path, next_seq: u64) -> std::collections::HashSet<Vec<u8>> {
+    let mut set = std::collections::HashSet::new();
+    for seq in (next_seq.saturating_sub(RECENT_WINDOW)..next_seq).rev() {
+        if let Ok(b) = fs::read(dir.join(format!("snap-{seq:05}.json"))) {
+            set.insert(b);
+        }
+    }
+    set
 }
 
 /// Atomic write: tmp→fsync→rename.
@@ -230,27 +234,45 @@ mod tests {
         tempfile::tempdir().expect("tempdir")
     }
 
-    #[test]
-    fn write_snap_if_newer_skips_reread_records() {
-        let d = tmp();
-        let rec = |ts: u64| format!("{{\"seq\":1,\"ts_ns\":{ts},\"uid\":0,\"pid\":1,\"blob_len\":1}}");
-        let mut w = SessionWriter::open(d.path(), 0).unwrap();
-        assert!(w.write_snap_if_newer(100, rec(100).as_bytes()).unwrap());
-        // the same ring re-read by the next drain: nothing new is written
-        assert!(!w.write_snap_if_newer(100, rec(100).as_bytes()).unwrap());
-        let mut w2 = SessionWriter::open(d.path(), 0).unwrap(); // a later drain = a fresh writer on the same dir
-        assert!(!w2.write_snap_if_newer(100, rec(100).as_bytes()).unwrap());
-        assert!(!w2.write_snap_if_newer(50, rec(50).as_bytes()).unwrap());
-        assert!(w2.write_snap_if_newer(101, rec(101).as_bytes()).unwrap());
-        assert_eq!(fs::read_dir(d.path()).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("snap-")).count(), 2);
+    fn rec(seq: u64, ts: u64) -> Vec<u8> {
+        format!("{{\"seq\":{seq},\"ts_ns\":{ts},\"uid\":0,\"pid\":1,\"blob_len\":1}}").into_bytes()
+    }
+
+    fn snap_files(d: &std::path::Path) -> usize {
+        fs::read_dir(d).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("snap-")).count()
     }
 
     #[test]
-    fn write_snap_if_newer_writes_when_dir_empty_or_unparseable() {
+    fn write_snap_if_new_skips_reread_records_across_drains() {
         let d = tmp();
-        fs::write(d.path().join("snap-00000.json"), b"not json").unwrap();
         let mut w = SessionWriter::open(d.path(), 0).unwrap();
-        assert!(w.write_snap_if_newer(5, b"{\"ts_ns\":5}").unwrap());
+        assert!(w.write_snap_if_new(&rec(1, 100)).unwrap());
+        assert!(w.write_snap_if_new(&rec(2, 200)).unwrap());
+        // the same ring re-read: nothing new, within one writer and by a fresh writer (a later drain)
+        assert!(!w.write_snap_if_new(&rec(1, 100)).unwrap());
+        let mut w2 = SessionWriter::open(d.path(), 0).unwrap();
+        assert!(!w2.write_snap_if_new(&rec(1, 100)).unwrap());
+        assert!(!w2.write_snap_if_new(&rec(2, 200)).unwrap());
+        assert_eq!(snap_files(d.path()), 2);
+    }
+
+    #[test]
+    fn write_snap_if_new_keeps_events_after_clock_step_equal_ts_and_seq_reset() {
+        let d = tmp();
+        let mut w = SessionWriter::open(d.path(), 0).unwrap();
+        assert!(w.write_snap_if_new(&rec(10, 5_000)).unwrap());
+        assert!(w.write_snap_if_new(&rec(11, 1_000)).unwrap(), "clock stepped backwards: a new record is still persisted");
+        assert!(w.write_snap_if_new(&rec(12, 1_000)).unwrap(), "same ts_ns, different seq: a different record");
+        assert!(w.write_snap_if_new(&rec(1, 9_000)).unwrap(), "seq reset after reboot: a different record");
+        assert_eq!(snap_files(d.path()), 4);
+    }
+
+    #[test]
+    fn write_snap_if_new_writes_when_dir_empty_or_files_unreadable() {
+        let d = tmp();
+        fs::write(d.path().join("snap-00000.json"), [0xff, 0xfe]).unwrap();
+        let mut w = SessionWriter::open(d.path(), 0).unwrap();
+        assert!(w.write_snap_if_new(b"{\"ts_ns\":5}").unwrap());
         assert!(d.path().join("snap-00001.json").exists());
     }
 

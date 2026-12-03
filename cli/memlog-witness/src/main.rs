@@ -186,7 +186,7 @@ fn do_daemon_loop(out: &Path, device: &str, quota: u64) -> io::Result<()> {
             rec.header.pid,
             rec.blob.len(),
         );
-        if w.write_snap_if_newer(rec.header.ts_ns, json.as_bytes())? {
+        if w.write_snap_if_new(json.as_bytes())? {
             eprintln!(
                 "memlog-witness: wrote snap for session={sid} seq={}",
                 rec.header.seq
