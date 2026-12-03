@@ -18,6 +18,8 @@ pub struct SessionWriter {
     dir: PathBuf,
     next_seq: u64,
     quota_bytes: u64,
+    /// `ts_ns` of the newest snapshot already on disk (None when the dir has none or it is unreadable).
+    last_ts_ns: Option<u64>,
 }
 
 impl SessionWriter {
@@ -27,10 +29,12 @@ impl SessionWriter {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
         let next_seq = probe_next_seq(&dir);
+        let last_ts_ns = last_snap_ts_ns(&dir, next_seq);
         Ok(SessionWriter {
             dir,
             next_seq,
             quota_bytes,
+            last_ts_ns,
         })
     }
 
@@ -60,6 +64,22 @@ impl SessionWriter {
         }
 
         self.enforce_quota()
+    }
+
+    /// Write `json_bytes` as the next snapshot only when `ts_ns` is newer than the newest snapshot already
+    /// on disk. The device ring is not consumed by reads, so every drain re-reads records that were
+    /// persisted by an earlier drain; without this guard each drain re-persisted them as new files
+    /// (A1766: ~190 GB of byte-identical 80-byte snapshots on carbon). `ts_ns` is wall-clock, so a
+    /// reboot that resets the device `seq` does not make new events look old. Returns whether a file was written.
+    pub fn write_snap_if_newer(&mut self, ts_ns: u64, json_bytes: &[u8]) -> io::Result<bool> {
+        if let Some(last) = self.last_ts_ns {
+            if ts_ns <= last {
+                return Ok(false);
+            }
+        }
+        self.write_snap(json_bytes)?;
+        self.last_ts_ns = Some(ts_ns);
+        Ok(true)
     }
 
     /// Write a sentinel for a ring-overrun event.
@@ -133,6 +153,15 @@ fn probe_next_seq(dir: &Path) -> u64 {
     max.map(|n| n + 1).unwrap_or(0)
 }
 
+/// `ts_ns` recorded in the newest snapshot (`snap-{next_seq-1}.json`), if present and parseable.
+fn last_snap_ts_ns(dir: &Path, next_seq: u64) -> Option<u64> {
+    let last = next_seq.checked_sub(1)?;
+    let text = fs::read_to_string(dir.join(format!("snap-{last:05}.json"))).ok()?;
+    let rest = text.split("\"ts_ns\":").nth(1)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
 /// Atomic write: tmp→fsync→rename.
 fn atomic_write(tmp: &Path, dst: &Path, data: &[u8]) -> io::Result<()> {
     {
@@ -199,6 +228,30 @@ mod tests {
 
     fn tmp() -> TempDir {
         tempfile::tempdir().expect("tempdir")
+    }
+
+    #[test]
+    fn write_snap_if_newer_skips_reread_records() {
+        let d = tmp();
+        let rec = |ts: u64| format!("{{\"seq\":1,\"ts_ns\":{ts},\"uid\":0,\"pid\":1,\"blob_len\":1}}");
+        let mut w = SessionWriter::open(d.path(), 0).unwrap();
+        assert!(w.write_snap_if_newer(100, rec(100).as_bytes()).unwrap());
+        // the same ring re-read by the next drain: nothing new is written
+        assert!(!w.write_snap_if_newer(100, rec(100).as_bytes()).unwrap());
+        let mut w2 = SessionWriter::open(d.path(), 0).unwrap(); // a later drain = a fresh writer on the same dir
+        assert!(!w2.write_snap_if_newer(100, rec(100).as_bytes()).unwrap());
+        assert!(!w2.write_snap_if_newer(50, rec(50).as_bytes()).unwrap());
+        assert!(w2.write_snap_if_newer(101, rec(101).as_bytes()).unwrap());
+        assert_eq!(fs::read_dir(d.path()).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("snap-")).count(), 2);
+    }
+
+    #[test]
+    fn write_snap_if_newer_writes_when_dir_empty_or_unparseable() {
+        let d = tmp();
+        fs::write(d.path().join("snap-00000.json"), b"not json").unwrap();
+        let mut w = SessionWriter::open(d.path(), 0).unwrap();
+        assert!(w.write_snap_if_newer(5, b"{\"ts_ns\":5}").unwrap());
+        assert!(d.path().join("snap-00001.json").exists());
     }
 
     #[test]

@@ -186,11 +186,12 @@ fn do_daemon_loop(out: &Path, device: &str, quota: u64) -> io::Result<()> {
             rec.header.pid,
             rec.blob.len(),
         );
-        w.write_snap(json.as_bytes())?;
-        eprintln!(
-            "memlog-witness: wrote snap for session={sid} seq={}",
-            rec.header.seq
-        );
+        if w.write_snap_if_newer(rec.header.ts_ns, json.as_bytes())? {
+            eprintln!(
+                "memlog-witness: wrote snap for session={sid} seq={}",
+                rec.header.seq
+            );
+        }
     }
     eprintln!("memlog-witness: device drained (EOF)");
     Ok(())
