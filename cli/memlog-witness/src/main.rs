@@ -170,11 +170,17 @@ fn do_daemon_loop(out: &Path, device: &str, quota: u64) -> io::Result<()> {
     let buf = libmemlog::read_all_records(&mut file)?;
 
     let records = parse_records(&buf);
+    // The ring is re-read on every drain: size each session's already-persisted window by how many of its records the ring holds now.
+    let mut ring_counts: HashMap<String, u64> = HashMap::new();
+    for rec in &records {
+        *ring_counts.entry(derive_session_id(&rec.header.session_id, rec.header.pid)).or_insert(0) += 1;
+    }
     for rec in records {
         let sid = derive_session_id(&rec.header.session_id, rec.header.pid);
         let session_dir = out.join(&sid);
+        let window = ring_counts.get(&sid).copied().unwrap_or(0) + 64;
         let w = writers.entry(sid.clone()).or_insert_with(|| {
-            let w = SessionWriter::open(&session_dir, quota).expect("open session dir");
+            let w = SessionWriter::open_with_window(&session_dir, quota, window).expect("open session dir");
             write_session_meta(&session_dir, &sid).ok();
             w
         });
@@ -186,11 +192,12 @@ fn do_daemon_loop(out: &Path, device: &str, quota: u64) -> io::Result<()> {
             rec.header.pid,
             rec.blob.len(),
         );
-        w.write_snap(json.as_bytes())?;
-        eprintln!(
-            "memlog-witness: wrote snap for session={sid} seq={}",
-            rec.header.seq
-        );
+        if w.write_snap_if_new(json.as_bytes())? {
+            eprintln!(
+                "memlog-witness: wrote snap for session={sid} seq={}",
+                rec.header.seq
+            );
+        }
     }
     eprintln!("memlog-witness: device drained (EOF)");
     Ok(())
